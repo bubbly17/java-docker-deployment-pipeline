@@ -8,7 +8,6 @@ pipeline {
 
     environment {
         AWS_REGION = 'ap-south-1'
-        AWS_ACCOUNT_ID = '324464329126'
         ECR_REPOSITORY = 'three-pipeline-devops-java-app'
         ECR_REGISTRY = '324464329126.dkr.ecr.ap-south-1.amazonaws.com'
         APP_INSTANCE_ID = 'i-01cd77050774e2796'
@@ -90,7 +89,7 @@ pipeline {
                             \\"docker stop java-microservice || true\\",
                             \\"docker rm java-microservice || true\\",
                             \\"docker run -d --name java-microservice --restart unless-stopped -p 8080:8080 ${IMAGE_URI}\\",
-                            \\"curl -fsS http://localhost:8080/api/hello\\"
+                            \\"for i in 1 2 3 4 5 6 7 8 9 10 11 12; do if curl -fsS http://localhost:8080/api/hello; then exit 0; fi; sleep 5; done; docker logs java-microservice; exit 1\\"
                         ]" \
                         --query "Command.CommandId" \
                         --output text)
@@ -136,7 +135,6 @@ pipeline {
         always {
             sh '''
                 docker logout ${ECR_REGISTRY} || true
-                docker image prune -f || true
             '''
         }
     }
