@@ -22,6 +22,7 @@ pipeline {
                     git --version
                     docker --version
                     aws --version
+                    python3 --version
                 '''
             }
         }
@@ -70,6 +71,7 @@ pipeline {
             }
         }
 
+
         stage('Deploy to EC2 using SSM') {
             steps {
                 sh '''
@@ -77,26 +79,153 @@ pipeline {
 
                     IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:build-${BUILD_NUMBER}"
 
+                    echo "Preparing deployment script..."
+
+                    cat > deployment.sh <<'DEPLOY_SCRIPT'
+#!/bin/bash
+set -Eeuo pipefail
+
+IMAGE_URI="__IMAGE_URI__"
+AWS_REGION="__AWS_REGION__"
+ECR_REGISTRY="__ECR_REGISTRY__"
+
+rollback() {
+    local original_status=$?
+
+    echo "Deployment failed. Starting recovery..."
+    trap - ERR
+    set +e
+
+    local recovered=false
+
+    if docker container inspect java-microservice-previous >/dev/null 2>&1; then
+        docker rm -f java-microservice >/dev/null 2>&1 || true
+
+        if docker rename java-microservice-previous java-microservice &&
+           docker start java-microservice; then
+            echo "Previous application started."
+        fi
+
+    elif docker container inspect java-microservice >/dev/null 2>&1; then
+        echo "Starting the existing application container..."
+        docker start java-microservice >/dev/null 2>&1 || true
+    else
+        echo "ERROR: No application container available for recovery."
+    fi
+
+    for i in {1..12}; do
+        if curl -fsS http://localhost:8080/api/hello >/dev/null; then
+            recovered=true
+            break
+        fi
+        sleep 5
+    done
+
+    if [ "$recovered" = "true" ]; then
+        echo "Recovery successful. Previous application is healthy."
+    else
+        echo "ERROR: Recovery failed. Application is not healthy."
+        docker logs java-microservice || true
+    fi
+
+    # Preserve the original deployment failure for Jenkins.
+    exit "$original_status"
+}
+
+trap rollback ERR
+
+echo "Checking for an existing rollback container..."
+
+if docker container inspect java-microservice-previous >/dev/null 2>&1; then
+    echo "A previous rollback container already exists. Stopping deployment."
+    exit 1
+fi
+
+echo "Authenticating with Amazon ECR..."
+aws ecr get-login-password --region "$AWS_REGION" |
+    docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+echo "Pulling new image..."
+docker pull "$IMAGE_URI"
+
+echo "Checking current application..."
+docker container inspect java-microservice >/dev/null
+
+echo "Preserving current application..."
+docker stop java-microservice
+docker rename java-microservice java-microservice-previous
+
+echo "Starting new application..."
+docker run -d \
+    --name java-microservice \
+    --restart unless-stopped \
+    -p 8080:8080 \
+    "$IMAGE_URI"
+
+echo "Checking new application health..."
+
+healthy=false
+
+for i in {1..12}; do
+    if curl -fsS http://localhost:8080/api/hello; then
+        healthy=true
+        break
+    fi
+
+    echo "Health check attempt $i failed."
+    sleep 5
+done
+
+if [ "$healthy" != "true" ]; then
+    echo "New application failed its health check."
+    docker logs java-microservice || true
+    false
+fi
+
+echo "New application is healthy."
+
+# Do not roll back if removing the old container fails.
+trap - ERR
+
+if ! docker rm java-microservice-previous; then
+    echo "WARNING: New application is healthy, but old container cleanup failed."
+fi
+
+echo "Deployment completed successfully."
+DEPLOY_SCRIPT
+
+                    sed -i \
+                        -e "s|__IMAGE_URI__|${IMAGE_URI}|g" \
+                        -e "s|__AWS_REGION__|${AWS_REGION}|g" \
+                        -e "s|__ECR_REGISTRY__|${ECR_REGISTRY}|g" \
+                        deployment.sh
+
+                    python3 - <<'PY'
+import json
+
+with open("deployment.sh", "r") as script_file:
+    script = script_file.read()
+
+command = "bash -s <<'DEPLOY_SCRIPT'\n" + script + "\nDEPLOY_SCRIPT"
+
+with open("ssm-parameters.json", "w") as json_file:
+    json.dump({"commands": [command]}, json_file)
+PY
+
+                    echo "Sending deployment command to application EC2..."
+
                     COMMAND_ID=$(aws ssm send-command \
                         --region ${AWS_REGION} \
                         --instance-ids ${APP_INSTANCE_ID} \
                         --document-name "AWS-RunShellScript" \
-                        --comment "Deploy Java microservice build ${BUILD_NUMBER}" \
-                        --parameters "commands=[
-                            \\"set -e\\",
-                            \\"aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${ECR_REGISTRY}\\",
-                            \\"docker pull ${IMAGE_URI}\\",
-                            \\"docker stop java-microservice || true\\",
-                            \\"docker rm java-microservice || true\\",
-                            \\"docker run -d --name java-microservice --restart unless-stopped -p 8080:8080 ${IMAGE_URI}\\",
-                            \\"for i in 1 2 3 4 5 6 7 8 9 10 11 12; do if curl -fsS http://localhost:8080/api/hello; then exit 0; fi; sleep 5; done; docker logs java-microservice; exit 1\\"
-                        ]" \
+                        --comment "Deploy Java microservice build ${BUILD_NUMBER} with rollback" \
+                        --parameters file://ssm-parameters.json \
                         --query "Command.CommandId" \
                         --output text)
 
                     echo "SSM Command ID: ${COMMAND_ID}"
 
-                    for attempt in $(seq 1 30); do
+                    for attempt in $(seq 1 60); do
                         STATUS=$(aws ssm get-command-invocation \
                             --region ${AWS_REGION} \
                             --command-id "${COMMAND_ID}" \
@@ -139,4 +268,3 @@ pipeline {
         }
     }
 }
-
