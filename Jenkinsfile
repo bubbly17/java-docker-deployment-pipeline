@@ -206,7 +206,7 @@ import json
 with open("deployment.sh", "r") as script_file:
     script = script_file.read()
 
-command = "bash -s <<'DEPLOY_SCRIPT'\n" + script + "\nDEPLOY_SCRIPT"
+command = "bash -s <<'DEPLOY_SCRIPT'" + chr(10) + script + chr(10) + "DEPLOY_SCRIPT"
 
 with open("ssm-parameters.json", "w") as json_file:
     json.dump({"commands": [command]}, json_file)
