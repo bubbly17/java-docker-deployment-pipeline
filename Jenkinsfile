@@ -153,6 +153,8 @@ docker container inspect java-microservice >/dev/null
 echo "Preserving current application..."
 docker stop java-microservice
 docker rename java-microservice java-microservice-previous
+echo "TEST: Simulating failure after renaming the previous container."
+false
 
 echo "Starting new application..."
 docker run -d \
