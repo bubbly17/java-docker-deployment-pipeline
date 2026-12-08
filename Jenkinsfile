@@ -133,8 +133,6 @@ rollback() {
 }
 
 trap rollback ERR
-echo "TEST: Simulating a deployment failure before changing the running container."
-false
 echo "Checking for an existing rollback container..."
 
 if docker container inspect java-microservice-previous >/dev/null 2>&1; then
