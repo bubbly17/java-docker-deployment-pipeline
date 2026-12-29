@@ -1,271 +1,262 @@
 
-pipeline {
-    agent {
-        label 'temporary-agent'
+node('temporary-agent') {
+    stage('Diagnostics') {
+
+        echo "Checking Java..."
+        sh 'java -version'
+
+        echo "Checking Docker..."
+        sh 'docker --version'
+
+        echo "Checking AWS CLI..."
+        sh 'aws --version'
+
+        echo "Checking AWS IAM Identity..."
+        sh 'aws sts get-caller-identity'
     }
 
-    options {
-        timestamps()
+    stage('ECR Authentication Test') {
+
+        echo "Testing Docker authentication with Amazon ECR..."
+
+        sh '''
+            aws ecr get-login-password \
+              --region ap-south-1 | \
+            docker login \
+              --username AWS \
+              --password-stdin 324464329126.dkr.ecr.ap-south-1.amazonaws.com
+        '''
     }
 
-    environment {
-        AWS_REGION = 'ap-south-1'
-        ECR_REPOSITORY = 'three-pipeline-devops-java-app'
-        ECR_REGISTRY = '324464329126.dkr.ecr.ap-south-1.amazonaws.com'
-        APP_INSTANCE_ID = 'i-01cd77050774e2796'
+    stage('Checkout Java Application') {
+
+        echo "Cloning Java application from GitHub..."
+
+        dir('java-source') {
+
+            git branch: 'devops',
+                url: 'https://github.com/bubbly17/java-devops-project.git'
+
+            sh 'ls -la'
+        }
     }
 
-    stages {
+    stage('Check Maven') {
 
-        stage('Check Tools') {
-            steps {
-                sh '''
-                    echo "Checking required tools..."
-                    git --version
-                    docker --version
-                    aws --version
-                    python3 --version
-                '''
-            }
+        echo "Checking Maven installation..."
+
+        sh 'mvn --version'
+    }
+
+    stage('Build Java Application') {
+
+        dir('java-source') {
+
+            echo "Building Java application with Maven..."
+
+            sh 'mvn clean package'
+
+            echo "Checking generated JAR files..."
+
+            sh 'ls -lh target/'
+
+            sh 'unzip -p target/java-devops-project-1.0.0.jar META-INF/MANIFEST.MF'
         }
+    }
 
-        stage('Checkout Application Source') {
-            steps {
-                dir('app') {
-                    git branch: 'devops',
-                        url: 'https://github.com/bubbly17/java-microservice.git'
-                }
-            }
+    stage('Build Docker Image') {
+
+        dir('java-source') {
+
+            echo "Building Docker image..."
+
+            sh '''
+                docker build \
+                  -t java-microservice:build-${BUILD_NUMBER} .
+            '''
+
+            echo "Verifying Docker image..."
+
+            sh 'docker images java-microservice'
         }
+    }
 
-        stage('Build Docker Image') {
-            steps {
-                sh '''
-                    docker build \
-                        -t ${ECR_REPOSITORY}:build-${BUILD_NUMBER} \
-                        -f Dockerfile app
-                '''
-            }
-        }
+    stage('Push Docker Image to ECR') {
 
-        stage('Login to Amazon ECR') {
-            steps {
-                sh '''
-                    aws ecr get-login-password \
-                        --region ${AWS_REGION} |
-                    docker login \
-                        --username AWS \
-                        --password-stdin ${ECR_REGISTRY}
-                '''
-            }
-        }
+        echo "Tagging Docker image for ECR..."
 
-        stage('Push Image to ECR') {
-            steps {
-                sh '''
-                    docker tag \
-                        ${ECR_REPOSITORY}:build-${BUILD_NUMBER} \
-                        ${ECR_REGISTRY}/${ECR_REPOSITORY}:build-${BUILD_NUMBER}
+        sh '''
+            docker tag \
+              java-microservice:build-${BUILD_NUMBER} \
+              324464329126.dkr.ecr.ap-south-1.amazonaws.com/three-pipeline-devops-java-app:build-${BUILD_NUMBER}
+        '''
 
-                    docker push \
-                        ${ECR_REGISTRY}/${ECR_REPOSITORY}:build-${BUILD_NUMBER}
-                '''
-            }
-        }
+        echo "Pushing Docker image to ECR..."
+
+        sh '''
+            docker push \
+              324464329126.dkr.ecr.ap-south-1.amazonaws.com/three-pipeline-devops-java-app:build-${BUILD_NUMBER}
+        '''
+    }
 
 
-        stage('Deploy to EC2 using SSM') {
-            steps {
-                sh '''
-                    set -e
+stage('Deploy to Application EC2') {
 
-                    IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:build-${BUILD_NUMBER}"
+    echo "Deploying Docker image using AWS SSM..."
 
-                    echo "Preparing deployment script..."
+    sh '''#!/bin/bash
+        set -euo pipefail
 
-                    cat > deployment.sh <<'DEPLOY_SCRIPT'
-#!/bin/bash
-set -Eeuo pipefail
+        ECR_REGISTRY="324464329126.dkr.ecr.ap-south-1.amazonaws.com"
+        ECR_REPOSITORY="three-pipeline-devops-java-app"
+        APP_INSTANCE_ID="i-01cd77050774e2796"
 
-IMAGE_URI="__IMAGE_URI__"
-AWS_REGION="__AWS_REGION__"
-ECR_REGISTRY="__ECR_REGISTRY__"
+        IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:build-${BUILD_NUMBER}"
+
+        REMOTE_SCRIPT=$(cat <<'REMOTE_EOF'
+set -eu
+
+OLD_CONTAINER="java-microservice-old"
+NEW_CONTAINER="java-microservice"
 
 rollback() {
-    local original_status=$?
+    echo "Deployment failed. Starting rollback..."
 
-    echo "Deployment failed. Starting recovery..."
-    trap - ERR
-    set +e
+    docker rm -f "${NEW_CONTAINER}" 2>/dev/null || true
 
-    local recovered=false
-
-    if docker container inspect java-microservice-previous >/dev/null 2>&1; then
-        docker rm -f java-microservice >/dev/null 2>&1 || true
-
-        if docker rename java-microservice-previous java-microservice &&
-           docker start java-microservice; then
-            echo "Previous application started."
-        fi
-
-    elif docker container inspect java-microservice >/dev/null 2>&1; then
-        echo "Starting the existing application container..."
-        docker start java-microservice >/dev/null 2>&1 || true
+    if docker inspect "${OLD_CONTAINER}" >/dev/null 2>&1; then
+        docker rename "${OLD_CONTAINER}" "${NEW_CONTAINER}"
+        docker start "${NEW_CONTAINER}"
+        echo "Previous container restored."
     else
-        echo "ERROR: No application container available for recovery."
+        echo "No previous container available for rollback."
     fi
-
-    for i in {1..12}; do
-        if curl -fsS http://localhost:8080/api/hello >/dev/null; then
-            recovered=true
-            break
-        fi
-        sleep 5
-    done
-
-    if [ "$recovered" = "true" ]; then
-        echo "Recovery successful. Previous application is healthy."
-    else
-        echo "ERROR: Recovery failed. Application is not healthy."
-        docker logs java-microservice || true
-    fi
-
-    # Preserve the original deployment failure for Jenkins.
-    exit "$original_status"
 }
 
-trap rollback ERR
-echo "Checking for an existing rollback container..."
+echo "Logging in to ECR..."
 
-if docker container inspect java-microservice-previous >/dev/null 2>&1; then
-    echo "A previous rollback container already exists. Stopping deployment."
+aws ecr get-login-password --region ap-south-1 |
+docker login --username AWS --password-stdin "${ECR_REGISTRY}"
+
+echo "Pulling image: ${IMAGE_URI}"
+
+docker pull "${IMAGE_URI}"
+
+docker rm -f "${OLD_CONTAINER}" 2>/dev/null || true
+
+if docker inspect "${NEW_CONTAINER}" >/dev/null 2>&1; then
+    docker stop "${NEW_CONTAINER}" || true
+    docker rename "${NEW_CONTAINER}" "${OLD_CONTAINER}"
+fi
+
+echo "Starting new container..."
+
+if ! docker run -d \
+    --name "${NEW_CONTAINER}" \
+    --restart unless-stopped \
+    -p 8080:8080 \
+    "${IMAGE_URI}"; then
+
+    rollback
     exit 1
 fi
 
-echo "Authenticating with Amazon ECR..."
-aws ecr get-login-password --region "$AWS_REGION" |
-    docker login --username AWS --password-stdin "$ECR_REGISTRY"
+echo "Checking application health..."
 
-echo "Pulling new image..."
-docker pull "$IMAGE_URI"
+HEALTHY=0
 
-echo "Checking current application..."
-docker container inspect java-microservice >/dev/null
+for attempt in $(seq 1 12); do
 
-echo "Preserving current application..."
-docker stop java-microservice
-docker rename java-microservice java-microservice-previous
-
-echo "Starting new application..."
-docker run -d \
-    --name java-microservice \
-    --restart unless-stopped \
-    -p 8080:8080 \
-    "$IMAGE_URI"
-
-echo "Checking new application health..."
-
-healthy=false
-
-for i in {1..12}; do
     if curl -fsS http://localhost:8080/api/hello; then
-        healthy=true
+        HEALTHY=1
         break
     fi
 
-    echo "Health check attempt $i failed."
+    echo "Waiting for application: ${attempt}/12"
     sleep 5
 done
 
-if [ "$healthy" != "true" ]; then
-    echo "New application failed its health check."
-    docker logs java-microservice || true
-    false
+if [ "${HEALTHY}" -ne 1 ]; then
+    echo "Application health check failed."
+    rollback
+    exit 1
 fi
 
-echo "New application is healthy."
+echo "Application is healthy!"
 
-# Do not roll back if removing the old container fails.
-trap - ERR
-
-if ! docker rm java-microservice-previous; then
-    echo "WARNING: New application is healthy, but old container cleanup failed."
-fi
+docker rm -f "${OLD_CONTAINER}" 2>/dev/null || true
 
 echo "Deployment completed successfully."
-DEPLOY_SCRIPT
 
-                    sed -i \
-                        -e "s|__IMAGE_URI__|${IMAGE_URI}|g" \
-                        -e "s|__AWS_REGION__|${AWS_REGION}|g" \
-                        -e "s|__ECR_REGISTRY__|${ECR_REGISTRY}|g" \
-                        deployment.sh
+REMOTE_EOF
+)
 
-                    python3 - <<'PY'
-import json
+        # Pass the required values into the remote script
+        REMOTE_SCRIPT="export ECR_REGISTRY='${ECR_REGISTRY}'; export IMAGE_URI='${IMAGE_URI}'; ${REMOTE_SCRIPT}"
 
-with open("deployment.sh", "r") as script_file:
-    script = script_file.read()
+        # Encode the complete script so AWS CLI can safely receive it
+        ENCODED_SCRIPT=$(printf '%s' "${REMOTE_SCRIPT}" | base64 -w 0)
 
-command = "bash -s <<'DEPLOY_SCRIPT'" + chr(10) + script + chr(10) + "DEPLOY_SCRIPT"
+        REMOTE_COMMAND="echo ${ENCODED_SCRIPT} | base64 -d | bash"
 
-with open("ssm-parameters.json", "w") as json_file:
-    json.dump({"commands": [command]}, json_file)
-PY
+        echo "Sending deployment command to EC2..."
 
-                    echo "Sending deployment command to application EC2..."
+        COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "${APP_INSTANCE_ID}" \
+            --document-name "AWS-RunShellScript" \
+            --parameters "commands=${REMOTE_COMMAND}" \
+            --query "Command.CommandId" \
+            --output text)
 
-                    COMMAND_ID=$(aws ssm send-command \
-                        --region ${AWS_REGION} \
-                        --instance-ids ${APP_INSTANCE_ID} \
-                        --document-name "AWS-RunShellScript" \
-                        --comment "Deploy Java microservice build ${BUILD_NUMBER} with rollback" \
-                        --parameters file://ssm-parameters.json \
-                        --query "Command.CommandId" \
-                        --output text)
+        echo "SSM Command ID: ${COMMAND_ID}"
 
-                    echo "SSM Command ID: ${COMMAND_ID}"
+        for attempt in $(seq 1 60); do
 
-                    for attempt in $(seq 1 60); do
-                        STATUS=$(aws ssm get-command-invocation \
-                            --region ${AWS_REGION} \
-                            --command-id "${COMMAND_ID}" \
-                            --instance-id ${APP_INSTANCE_ID} \
-                            --query "Status" \
-                            --output text 2>/dev/null || true)
+            STATUS=$(aws ssm get-command-invocation \
+                --command-id "${COMMAND_ID}" \
+                --instance-id "${APP_INSTANCE_ID}" \
+                --query "Status" \
+                --output text 2>/dev/null || true)
 
-                        echo "Deployment status: ${STATUS}"
+            echo "Deployment status: ${STATUS}"
 
-                        if [ "${STATUS}" = "Success" ]; then
-                            echo "Deployment completed successfully!"
-                            exit 0
-                        fi
+            case "${STATUS}" in
 
-                        if [ "${STATUS}" = "Failed" ] || \
-                           [ "${STATUS}" = "Cancelled" ] || \
-                           [ "${STATUS}" = "TimedOut" ]; then
-                            aws ssm get-command-invocation \
-                                --region ${AWS_REGION} \
-                                --command-id "${COMMAND_ID}" \
-                                --instance-id ${APP_INSTANCE_ID}
-                            exit 1
-                        fi
+                Success)
+                    echo "Deployment succeeded!"
+                    exit 0
+                    ;;
 
-                        sleep 5
-                    done
+                Failed|Cancelled|TimedOut|Cancelling)
 
-                    echo "Deployment did not finish within the waiting period."
+                    echo "Deployment failed!"
+
+                    echo "Remote standard output:"
+
+                    aws ssm get-command-invocation \
+                        --command-id "${COMMAND_ID}" \
+                        --instance-id "${APP_INSTANCE_ID}" \
+                        --query "StandardOutputContent" \
+                        --output text || true
+
+                    echo "Remote error output:"
+
+                    aws ssm get-command-invocation \
+                        --command-id "${COMMAND_ID}" \
+                        --instance-id "${APP_INSTANCE_ID}" \
+                        --query "StandardErrorContent" \
+                        --output text || true
+
                     exit 1
-                '''
-            }
-        }
-    }
+                    ;;
 
-    post {
-        always {
-            sh '''
-                docker logout ${ECR_REGISTRY} || true
-            '''
-        }
-    }
+            esac
+
+            sleep 5
+        done
+
+        echo "Timed out waiting for deployment."
+        exit 1
+    '''
+}
 }
